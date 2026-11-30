@@ -280,7 +280,13 @@ function canalDe(phone) { return String(phone || "").startsWith("web:") ? "web" 
 function esTraficoPrueba(phone) {
   return TEST_PHONES.has(phone) || /^web:(test|verif|railway|prueba)/i.test(String(phone || ""));
 }
-function esRegistroPrueba(e) { return !!e.esPrueba || esTraficoPrueba(e.phone); }
+// Todo el chat web anterior a este corte fue de prueba (la burbuja aún no estaba en cintecsa.cl;
+// solo se usaba en la página demo). Decisión de Gino, 30-11-2026.
+const WEB_PRUEBAS_HASTA = Date.parse("2026-11-30T15:00:00Z");
+function esRegistroPrueba(e) {
+  return !!e.esPrueba || esTraficoPrueba(e.phone) ||
+    (canalDe(e.phone) === "web" && Date.parse(e.timestamp) < WEB_PRUEBAS_HASTA);
+}
 
 // Escritura diferida: los eventos llegan seguido; se agrupan en una sola escritura
 let guardadoPendiente = null;
