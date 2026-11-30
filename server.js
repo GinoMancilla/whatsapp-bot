@@ -810,6 +810,11 @@ function cierrePorPaso(session) {
 // Regla de la IA: nunca inventar. Si lo que pregunta el cliente no está en la información
 // de CINTEC que se le entrega, la IA marca SIN_DATO y el bot deriva la consulta a un ejecutivo.
 const MARCA_SIN_DATO = /\bSIN_DATO\b[:.]?/g;
+// Si deriva, sobra que la IA diga "no tengo información…": el aviso del bot ya lo dice
+const FRASE_NO_TENGO = /[^.!?\n]*\b(no tengo|no cuento con|no dispongo de|no hay)\b[^.!?\n]*\b(informaci\w*|datos?|detalles?)\b[^.!?\n]*[.!?]?[ \t]*(\p{Extended_Pictographic}️?[ \t]*)*/giu;
+function limpiarTextoSinDato(t) {
+  return t.replace(MARCA_SIN_DATO, "").replace(FRASE_NO_TENGO, "").replace(/\n{3,}/g, "\n\n").trim();
+}
 const REGLA_NO_INVENTAR =
   "REGLA PRINCIPAL: NO inventes, supongas ni completes con conocimiento general. Cada dato de tu respuesta debe estar escrito " +
   "en la información que se te entrega. Si lo que pregunta el cliente (o una parte) no está ahí, responde solo lo que sí está " +
@@ -849,7 +854,7 @@ async function derivarConsultaSinDato(phone, session, pregunta) {
 // Quita la marca SIN_DATO de la respuesta de la IA; si estaba, agrega la derivación.
 async function aplicarSinDato(phone, session, pregunta, reply) {
   if (!/\bSIN_DATO\b/.test(reply)) return { reply, derivado: false };
-  const limpio = reply.replace(MARCA_SIN_DATO, "").trim();
+  const limpio = limpiarTextoSinDato(reply);
   const derivacion = await derivarConsultaSinDato(phone, session, pregunta);
   return { reply: limpio ? `${limpio}\n\n${derivacion}` : derivacion, derivado: true };
 }
@@ -1025,7 +1030,7 @@ async function responderSobreProducto(phone, session, pregunta, ficha) {
     });
     const bruto = r.content[0]?.text || "";
     const sinDato = /\bSIN_DATO\b/.test(bruto);
-    let reply = bruto.replace(MARCA_SIN_DATO, "").replace(/\*\*(.+?)\*\*/g, "*$1*").trim().replace(PREGUNTA_FINAL, "$1").trim();
+    let reply = (sinDato ? limpiarTextoSinDato(bruto) : bruto).replace(/\*\*(.+?)\*\*/g, "*$1*").trim().replace(PREGUNTA_FINAL, "$1").trim();
     if (!reply && !sinDato) return false;
     if (reply.includes(RESPUESTA_FUERA_DE_TEMA)) reply = RESPUESTA_FUERA_DE_TEMA;
     else {
@@ -1073,7 +1078,7 @@ async function recomendarEntreOpciones(phone, session, pregunta) {
     });
     const bruto = r.content[0]?.text || "";
     const sinDato = /\bSIN_DATO\b/.test(bruto);
-    let reply = bruto.replace(MARCA_SIN_DATO, "").replace(/\*\*(.+?)\*\*/g, "*$1*").trim().replace(PREGUNTA_FINAL, "$1").trim();
+    let reply = (sinDato ? limpiarTextoSinDato(bruto) : bruto).replace(/\*\*(.+?)\*\*/g, "*$1*").trim().replace(PREGUNTA_FINAL, "$1").trim();
     if (sinDato) {
       const derivacion = await derivarConsultaSinDato(phone, session, pregunta);
       reply = reply ? `${reply}\n\n${derivacion}` : derivacion;
@@ -1786,7 +1791,17 @@ async function handleMessage(phone, text) {
       const nombraProducto = catalogoWeb.mencionaProductoDeTienda(text) || esPedidoPorNecesidad(text);
       const pideEjecutivo = /hablar|ejecutivo|asesor|vendedor|persona real|reclamo|queja|factura|boleta|llamar|me llamen/.test(tInicial);
 
-      if (pideEjecutivo || (intencion === "contacto" && !nombraProducto)) {
+      // Solo un pedido explícito de ejecutivo va a contacto. "Tengo un problema", "una consulta",
+      // "una duda" no bastan: se evalúan abajo (tema CINTEC → se responde; otro tema → frase fija).
+      if (pideEjecutivo) {
+        if (prevSaludo) {
+          // Cliente conocido: ya sabemos su nombre, no se lo volvemos a pedir
+          session.data.nombreContacto = prevSaludo.razonSocial;
+          session.step = STEPS.CONTACTO_MOTIVO;
+          await sendMessage(phone, `${saludoInicial}\n\n` +
+            `👤 Con gusto le conectamos con un *ejecutivo de CINTEC*.\n\n¿En qué podemos ayudarle? Cuéntenos brevemente el motivo de su consulta.`);
+          break;
+        }
         session.step = STEPS.CONTACTO_NOMBRE;
         await sendMessage(phone, `${saludoInicial}\n\n` +
           `👤 Con gusto le conectamos con un *ejecutivo de CINTEC*.\n\n¿Cuál es su *nombre* para informarle?`
@@ -1811,6 +1826,17 @@ async function handleMessage(phone, text) {
         if (!fichaNombrada) await sendMessage(phone, saludoInicial);
         await sendMessage(phone, `🔍 Buscando *${productosIniciales}* en nuestro catálogo...`);
         await procesarProductos(phone, session);
+        break;
+      }
+
+      // Primer mensaje con contenido que no es un producto ("tengo un problema matemático",
+      // "¿hacen despacho a Osorno?"): la IA decide si es tema CINTEC (responde o deriva)
+      // o no (frase fija), y luego se pregunta qué necesita.
+      const soloSaludo = /^(hola|buen[oa]s?( (dias|tardes|noches))?|hey|alo|que tal|saludos)[\s,.!¿?]*$/.test(tInicial);
+      if (!soloSaludo && intencion !== "cotizar" && tInicial.split(" ").length >= 3) {
+        await sendMessage(phone, saludoInicial);
+        if (await responderConsulta(phone, session, text)) break;
+        await sendMessage(phone, PREGUNTA_QUE_NECESITA);
         break;
       }
 
