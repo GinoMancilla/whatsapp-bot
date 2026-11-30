@@ -272,18 +272,75 @@ async function crearRespaldo(motivo = "diario") {
 }
 setInterval(() => crearRespaldo("diario"), 24 * 60 * 60 * 1000); // respaldo diario automático
 
+// ─── Canal y tráfico de prueba ────────────────────────────────────────────────
+// Canal: "web" (burbuja de cintecsa.cl, sesiones web:<id>) o "whatsapp".
+// Prueba: números de TEST_PHONES y sesiones web de pruebas automáticas (test-, verif-, …).
+// Se registran igual (marcadas) para poder verlas en el panel con "incluir pruebas".
+function canalDe(phone) { return String(phone || "").startsWith("web:") ? "web" : "whatsapp"; }
+function esTraficoPrueba(phone) {
+  return TEST_PHONES.has(phone) || /^web:(test|verif|railway|prueba)/i.test(String(phone || ""));
+}
+function esRegistroPrueba(e) { return !!e.esPrueba || esTraficoPrueba(e.phone); }
+
+// Escritura diferida: los eventos llegan seguido; se agrupan en una sola escritura
+let guardadoPendiente = null;
+function guardarLogDiferido() {
+  if (guardadoPendiente) return;
+  guardadoPendiente = setTimeout(() => { guardadoPendiente = null; guardarLog(); }, 2000);
+}
+
+// ─── Eventos de conversación (para el embudo del panel) ───────────────────────
+// inicio · busqueda · opciones · sin_resultado · resumen · datos · lead · cierre · abandono
+function registrarEvento(phone, evento, extra = {}) {
+  const s = sessions[phone];
+  cotizacionesLog.push({
+    id:        `EV-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`,
+    tipo:      "evento",
+    evento,
+    timestamp: new Date().toISOString(),
+    phone,
+    canal:     canalDe(phone),
+    conv:      s?.data?.convId || "",
+    esPrueba:  esTraficoPrueba(phone),
+    ...extra,
+  });
+  guardarLogDiferido();
+}
+// Conversación que termina sin cierre: por inactividad (sesión expirada) o reiniciada con "hola"
+function registrarAbandono(phone, session, motivo) {
+  if (!session?.data?.convId || session.data.eventosRegistrados?.cierre || session.step === STEPS.DONE) return;
+  registrarEvento(phone, "abandono", { paso: session.step, motivo });
+}
+
+// Una sola vez por conversación (ej. "datos", "resumen")
+function registrarEventoUnaVez(phone, evento, extra = {}) {
+  const s = sessions[phone];
+  if (!s) return registrarEvento(phone, evento, extra);
+  s.data.eventosRegistrados = s.data.eventosRegistrados || {};
+  if (s.data.eventosRegistrados[evento]) return;
+  s.data.eventosRegistrados[evento] = true;
+  registrarEvento(phone, evento, extra);
+}
+
 // ─── Registro de conversaciones (auditoría interna) ───────────────────────────
 // Guarda cada consulta libre del cliente y la respuesta del asistente inteligente.
-function registrarConsulta(phone, pregunta, respuesta, contacto) {
-  if (TEST_PHONES.has(phone)) return; // los números de prueba no generan datos
+function registrarConsulta(phone, pregunta, respuesta, contacto, extra = {}) {
+  const r = String(respuesta || "");
   cotizacionesLog.push({
     id:        `CONS-${Date.now()}`,
     tipo:      "consulta",
     timestamp: new Date().toISOString(),
     phone,
+    canal:     canalDe(phone),
+    conv:      sessions[phone]?.data?.convId || "",
+    esPrueba:  esTraficoPrueba(phone),
     pregunta:  (pregunta  || "").slice(0, 500),
-    respuesta: (respuesta || "").slice(0, 1000),
+    respuesta: r.slice(0, 1000),
+    // Resultado de la consulta: respondida, derivada a un ejecutivo o fuera de tema
+    resultado: r.startsWith(RESPUESTA_FUERA_DE_TEMA) ? "fuera_de_tema"
+             : /derivé su consulta|debe confirmarlo un \*ejecutivo/.test(r) ? "derivada" : "respondida",
     ...(contacto ? { contacto } : {}), // nombre, empresa y contacto de quien consultó
+    ...extra,
   });
   guardarLog();
 }
@@ -323,11 +380,13 @@ function generarFolio() {
 // encuentra nada para probarlo una vez que la sesion expira. Se marcan
 // esPrueba:true para que reportes/export los sigan dejando fuera.
 function registrarCotizacion(phone, data) {
+  registrarEventoUnaVez(phone, "cierre", { resultado: "cotizacion", folio: data.folio || "" });
   cotizacionesLog.push({
     id:            `COT-${Date.now()}`,
     folio:         data.folio || "",
     tipo:          "cotizacion",
-    esPrueba:      TEST_PHONES.has(phone),
+    esPrueba:      esTraficoPrueba(phone),
+    canal:         canalDe(phone),
     timestamp:     new Date().toISOString(),
     phone,
     rut:           data.rut || "",
@@ -352,10 +411,12 @@ function registrarCotizacion(phone, data) {
 }
 
 function registrarContacto(phone, nombre, motivo) {
-  if (TEST_PHONES.has(phone)) return;
+  registrarEventoUnaVez(phone, "cierre", { resultado: "contacto" });
   cotizacionesLog.push({
     id:        `CTT-${Date.now()}`,
     tipo:      "contacto",
+    esPrueba:  esTraficoPrueba(phone),
+    canal:     canalDe(phone),
     timestamp: new Date().toISOString(),
     phone,
     nombre:    nombre || "",
@@ -365,10 +426,11 @@ function registrarContacto(phone, nombre, motivo) {
 }
 
 function registrarConversacionProblematica(phone, session, tipo, extra = {}) {
-  if (TEST_PHONES.has(phone)) return;
   cotizacionesLog.push({
     id:               `PROB-${Date.now()}`,
     tipo,
+    esPrueba:         esTraficoPrueba(phone),
+    canal:            canalDe(phone),
     timestamp:        new Date().toISOString(),
     phone,
     step:             session.step,
@@ -418,6 +480,7 @@ setInterval(() => {
   const now = Date.now();
   for (const phone of Object.keys(sessions)) {
     if (now - (sessions[phone].lastActivity || 0) > SESSION_TTL) {
+      registrarAbandono(phone, sessions[phone], "inactividad");
       delete sessions[phone];
     }
   }
@@ -852,7 +915,14 @@ async function derivarConsultaSinDato(phone, session, pregunta) {
 }
 
 // Quita la marca SIN_DATO de la respuesta de la IA; si estaba, agrega la derivación.
+// La IA a veces deriva "a mano" ("contáctese con un ejecutivo…") en vez de marcar SIN_DATO:
+// se trata igual, para que el ejecutivo reciba el aviso y la consulta cuente como derivada.
+const DERIVA_A_MANO = /\b(cont[aá]ct\w*|comun[ií]que\w*|consult\w*|escrib\w*|llam\w*)\b[^.\n]{0,30}\bejecutivo|\bejecutivo (de cintec )?(puede|podr[aá])\b/i;
 async function aplicarSinDato(phone, session, pregunta, reply) {
+  if (!/\bSIN_DATO\b/.test(reply) && DERIVA_A_MANO.test(reply)) {
+    // Se quita la frase de la IA que manda al ejecutivo: el aviso lo pone el bot
+    reply = reply.split(/(?<=[.!?])\s+/).filter(o => !DERIVA_A_MANO.test(o)).join(" ") + "\nSIN_DATO";
+  }
   if (!/\bSIN_DATO\b/.test(reply)) return { reply, derivado: false };
   const limpio = limpiarTextoSinDato(reply);
   const derivacion = await derivarConsultaSinDato(phone, session, pregunta);
@@ -1041,7 +1111,7 @@ async function responderSobreProducto(phone, session, pregunta, ficha) {
         reply = reply ? `${reply}\n\n${derivacion}` : derivacion;
       }
     }
-    registrarConsulta(phone, pregunta, reply, session.data.lead);
+    registrarConsulta(phone, pregunta, reply, session.data.lead, { producto: ficha.nombre });
     session.data.ultimoConsultadoSku = ficha.sku;
     await sendMessage(phone, `${reply}\n\n${cierrePorPaso(session)}`);
     return true;
@@ -1168,6 +1238,7 @@ async function manejarDatosConsulta(phone, session, text) {
   }
 
   // Datos completos → se registran y se responde la consulta que había quedado pendiente
+  registrarEvento(phone, "lead", { nombre: d.leadNombre, empresa: d.leadEmpresa, contacto: esCanalWeb(phone) ? d.contactoWeb : "" });
   d.lead = {
     nombre: d.leadNombre, empresa: d.leadEmpresa,
     contacto: esCanalWeb(phone) ? d.contactoWeb : phone.replace(/^whatsapp:/, ""),
@@ -1671,8 +1742,19 @@ async function handleMessage(phone, text) {
   // menú de bienvenida). Se muta `session` en el lugar, nunca se reemplaza el
   // objeto, para no desincronizar esta variable local del mapa `sessions`.
   if (session.step !== STEPS.START && /^(hola|menu|nueva|reiniciar|inicio)$/i.test(normalizar(text))) {
+    registrarAbandono(phone, session, "reinicio");
     session.step = STEPS.START;
     session.data = {};
+  }
+
+  // Nueva conversación (sesión recién creada o reiniciada con "hola"): id + evento de inicio
+  if (!session.data.convId) {
+    session.data.convId = `${canalDe(phone) === "web" ? "W" : "WA"}-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
+    registrarEvento(phone, "inicio", {
+      cliente: datosPrevios(phone) ? "conocido" : "nuevo",
+      origen: extraerProductoDeLink(text) ? "link_producto" : "mensaje",
+      primerMensaje: text.slice(0, 140),
+    });
   }
 
   // Pidiendo nombre/empresa/contacto antes de responder una consulta de producto
@@ -2330,6 +2412,7 @@ async function pedirRut(phone, session) {
 // Pide el siguiente dato que falte y, cuando están todos, cierra (envía la cotización
 // o, si solo hay productos "precio a confirmar", deja la solicitud al ejecutivo).
 async function avanzarDatos(phone, session) {
+  registrarEventoUnaVez(phone, "datos");
   const d = session.data;
   // Cliente que vuelve: ofrecer los datos de su última cotización (una sola vez)
   if (!d.ofrecioDatosPrevios && !d.rut && !d.sinRut && !d.razonSocial) {
@@ -2368,6 +2451,7 @@ async function avanzarDatos(phone, session) {
       `\n\n👤 Un *ejecutivo de CINTEC* le enviará la cotización con precios a la brevedad.\n\n_Escriba *hola* si necesita algo más._`
     );
     await notificarInterno(phone, d);
+    registrarEventoUnaVez(phone, "cierre", { resultado: "solicitud", productos: (d.productosNoEncontrados || []).length });
     return;
   }
   if (!d.direccionEntrega) {
@@ -2548,6 +2632,7 @@ async function notificarContactoEjecutivo(phone, nombre, motivo, session) {
 
 // ─── Procesar productos ───────────────────────────────────────────────────────
 async function procesarProductos(phone, session) {
+  registrarEvento(phone, "busqueda", { texto: String(session.data.textoProductos || "").slice(0, 120) });
   // Inicializar acumuladores antes de cualquier operación
   if (!session.data.productosConfirmados)   session.data.productosConfirmados   = [];
   if (!session.data.productosBajoMargen)    session.data.productosBajoMargen    = [];
@@ -2713,6 +2798,7 @@ async function buscarParaClienteNuevo(phone, session, item) {
 
   if (allKeywords.length === 0) {
     session.data.productosNoEncontrados.push(item.nombre);
+    registrarEvento(phone, "sin_resultado", { consulta: String(item.nombre || "").slice(0, 120) });
     await sendMessage(phone, `ℹ️ No encontré _"${item.nombre}"_ en nuestro catálogo.\nUn representante revisará disponibilidad.`);
     session.data.itemsPendientes.shift();
     await procesarSiguienteProducto(phone, session);
@@ -2800,6 +2886,7 @@ async function buscarParaClienteNuevo(phone, session, item) {
     }
     // → derivar a representante
     session.data.productosNoEncontrados.push(item.nombre);
+    registrarEvento(phone, "sin_resultado", { consulta: String(item.nombre || "").slice(0, 120) });
     await sendMessage(phone,
       `ℹ️ No encontré _"${item.nombre}"_ en nuestro catálogo.\n` +
       `Un representante revisará disponibilidad.`
@@ -2891,6 +2978,7 @@ async function manejarFormato(phone, session, text) {
 
 // ─── Mostrar opciones de producto ─────────────────────────────────────────────
 async function mostrarOpcionesProducto(phone, session, opciones, item, encabezado = null) {
+  registrarEvento(phone, "opciones", { consulta: String(item?.nombre || "").slice(0, 120), n: (opciones || []).length });
   // Deduplicar por CodProd y tomar máx 4
   const unicosPorCod = {};
   opciones.forEach(p => { if (!unicosPorCod[p.CodProd]) unicosPorCod[p.CodProd] = p; });
@@ -3258,12 +3346,14 @@ async function mostrarResumenFinal(phone, session) {
     }
     // Solo productos para cotizar a mano (sin precio automático / no encontrados):
     // se piden los datos y el ejecutivo arma la cotización
+    registrarEventoUnaVez(phone, "resumen", { productos: (session.data.productosNoEncontrados || []).length });
     session.data.pedidoListo = true;
     session.data.soloEjecutivo = true;
     await avanzarDatos(phone, session);
     return;
   }
 
+  registrarEventoUnaVez(phone, "resumen", { productos: (session.data.productosConfirmados || []).length });
   let msg = `📋 *Resumen de su solicitud:*\n\n`;
   confirmados.forEach((item, i) => {
     const p = item.seleccionado;
@@ -4390,6 +4480,7 @@ async function manejarHidroSpecs(phone, session, text) {
 }
 
 async function finalizarFlujoHidro(phone, session) {
+  registrarEventoUnaVez(phone, "cierre", { resultado: "hidrolavadora" });
   // Con el nuevo orden puede no tener nombre todavía: se pide antes de derivar al especialista
   if (!session.data.razonSocial) {
     session.data.hidroPendienteNombre = true;
@@ -4832,12 +4923,82 @@ function clearPanelSession(req, res) {
 }
 
 // ─── Panel de control KPI ─────────────────────────────────────────────────────
-function buildKPIPage(nonce, showLogout = false) {
-  const cotizaciones  = cotizacionesLog.filter(e => e.tipo === "cotizacion" && !e.esPrueba);
-  const contactos     = cotizacionesLog.filter(e => e.tipo === "contacto");
-  const problematicas = cotizacionesLog.filter(e => e.tipo === "loop" || e.tipo === "sin_respuesta");
-  const comprobantes  = cotizacionesLog.filter(e => e.tipo === "comprobante");
-  const consultas     = cotizacionesLog.filter(e => e.tipo === "consulta");
+function buildKPIPage(nonce, showLogout = false, opts = {}) {
+  // Pestaña (todos / whatsapp / web) y si se incluyen las pruebas
+  const canal   = ["whatsapp", "web"].includes(opts.canal) ? opts.canal : "todos";
+  const pruebas = !!opts.pruebas;
+  const registros = cotizacionesLog.filter(e =>
+    (canal === "todos" || (e.canal || canalDe(e.phone)) === canal) && (pruebas || !esRegistroPrueba(e)));
+  const qs = (c, p) => `?canal=${c}${p ? "&pruebas=1" : ""}`;
+
+  const cotizaciones  = registros.filter(e => e.tipo === "cotizacion");
+  const contactos     = registros.filter(e => e.tipo === "contacto");
+  const problematicas = registros.filter(e => e.tipo === "loop" || e.tipo === "sin_respuesta");
+  const comprobantes  = registros.filter(e => e.tipo === "comprobante");
+  const consultas     = registros.filter(e => e.tipo === "consulta");
+  const eventos       = registros.filter(e => e.tipo === "evento");
+
+  // ── Conversaciones y embudo ─────────────────────────────────────────────────
+  const convs = new Map(); // conv → { canal, pasos:Set, cierre, abandono }
+  for (const e of eventos) {
+    if (!e.conv) continue;
+    if (!convs.has(e.conv)) convs.set(e.conv, { canal: e.canal, pasos: new Set(), cierre: null, abandono: null, ts: e.timestamp });
+    const c = convs.get(e.conv);
+    c.pasos.add(e.evento);
+    if (e.evento === "cierre") c.cierre = e.resultado;
+    if (e.evento === "abandono") c.abandono = e.paso;
+  }
+  const listaConvs = [...convs.values()].filter(c => c.pasos.has("inicio"));
+  const totalConvs = listaConvs.length;
+  const ETAPAS = [
+    ["inicio",   "Iniciaron conversación"],
+    ["busqueda", "Buscaron un producto"],
+    ["opciones", "Vieron opciones"],
+    ["resumen",  "Armaron un pedido"],
+    ["datos",    "Llegaron a los datos"],
+    ["cierre",   "Cotización o solicitud enviada"],
+  ];
+  const embudo = ETAPAS.map(([k, label]) => ({ label, n: listaConvs.filter(c => c.pasos.has(k)).length }));
+  const cierres = listaConvs.filter(c => c.cierre);
+  const tasaCierre = totalConvs ? Math.round(cierres.length * 100 / totalConvs) : 0;
+  const cierresPor = r => cierres.filter(c => c.cierre === r).length;
+  const NOMBRE_PASO = {
+    start: "Saludo", waiting_productos: "Pidiendo productos", eligiendo_opcion: "Eligiendo opción",
+    confirmando: "Confirmando producto", waiting_formato: "Eligiendo formato", waiting_cantidad: "Indicando cantidad",
+    waiting_mas: "¿Algo más?", waiting_rut: "Pidiendo RUT", waiting_razon: "Pidiendo nombre",
+    waiting_entrega: "Pidiendo dirección", waiting_email: "Pidiendo correo", web_contacto: "Pidiendo contacto (web)",
+    datos_previos: "Ofreciendo datos previos", lead_nombre: "Datos para consulta: nombre",
+    lead_empresa: "Datos para consulta: empresa", lead_contacto: "Datos para consulta: contacto",
+    contacto_nombre: "Contacto ejecutivo: nombre", contacto_motivo: "Contacto ejecutivo: motivo",
+  };
+  const abandonoMap = {};
+  listaConvs.filter(c => c.abandono && !c.cierre).forEach(c => {
+    const k = NOMBRE_PASO[c.abandono] || c.abandono;
+    abandonoMap[k] = (abandonoMap[k] || 0) + 1;
+  });
+  const abandonos = Object.entries(abandonoMap).sort((a, b) => b[1] - a[1]);
+
+  // ── Consultas: resultado y productos consultados ───────────────────────────
+  const resultadoConsulta = c => c.resultado ||
+    (String(c.respuesta || "").startsWith(RESPUESTA_FUERA_DE_TEMA) ? "fuera_de_tema" : "respondida");
+  const consRespondidas = consultas.filter(c => resultadoConsulta(c) === "respondida").length;
+  const consDerivadas   = consultas.filter(c => resultadoConsulta(c) === "derivada").length;
+  const consFuera       = consultas.filter(c => resultadoConsulta(c) === "fuera_de_tema").length;
+  const contar = (arr, f) => {
+    const m = {};
+    arr.forEach(x => { const k = f(x); if (k) m[k] = (m[k] || 0) + 1; });
+    return Object.entries(m).sort((a, b) => b[1] - a[1]).slice(0, 10);
+  };
+  const topConsultados = contar(consultas, c => c.producto);
+  const topBusquedas   = contar(eventos.filter(e => e.evento === "busqueda"), e => normalizar(e.texto || "").slice(0, 60));
+  const topSinResult   = contar(eventos.filter(e => e.evento === "sin_resultado"), e => normalizar(e.consulta || "").slice(0, 60));
+  const leads = eventos.filter(e => e.evento === "lead").reverse().slice(0, 15);
+  const desdeLink = eventos.filter(e => e.evento === "inicio" && e.origen === "link_producto").length;
+  const etiquetaCanal = { todos: "WhatsApp + Chat web", whatsapp: "WhatsApp", web: "Chat web cintecsa.cl" }[canal];
+  const fmtFecha = t => new Date(t).toLocaleString("es-CL", { timeZone: "America/Santiago", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  const quien = c => canalDe(c.phone) === "web"
+    ? `<span class="tag tag-rec">Web</span>${c.contacto?.contacto ? ` ${escapeHtml(c.contacto.contacto)}` : ""}`
+    : `<span class="tag tag-new">WA</span> +${escapeHtml(c.phone)}`;
   const hidroPendientesList = [...hidroSolicitudes.entries()]
     .map(([phone, entry]) => ({
       phone,
@@ -4908,7 +5069,7 @@ function buildKPIPage(nonce, showLogout = false) {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Panel CINTEC · Bot WhatsApp</title>
+<title>Panel CINTEC · Asistente</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:'Segoe UI',Arial,sans-serif;background:#F1F5F9;color:#1E293B;min-height:100vh}
@@ -4971,6 +5132,21 @@ tbody tr:hover td{background:#FAFAFA}
 .rank{width:22px;height:22px;border-radius:50%;background:#F1F5F9;display:inline-flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;color:#64748B}
 .rank.top{background:#FEF2F2;color:#ED0914}
 
+/* ── Pestañas ── */
+.tabs{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:18px}
+.tab{padding:8px 18px;border-radius:999px;background:#fff;color:#475569;font-size:13px;font-weight:700;text-decoration:none;box-shadow:0 1px 4px rgba(0,0,0,.06)}
+.tab.on{background:#ED0914;color:#fff}
+.toggle{margin-left:auto;font-size:12px;color:#475569;text-decoration:none;background:#fff;border:1px solid #E2E8F0;border-radius:999px;padding:7px 14px;font-weight:600}
+.toggle.on{border-color:#F59E0B;color:#92400E;background:#FFFBEB}
+/* ── Embudo ── */
+.fun-row{display:grid;grid-template-columns:200px 1fr 70px;align-items:center;gap:10px;margin-bottom:9px;font-size:12.5px}
+.fun-bar{height:22px;border-radius:6px;background:#F1F5F9;overflow:hidden}
+.fun-bar span{display:block;height:100%;background:linear-gradient(90deg,#ED0914,#FF6B6B);border-radius:6px}
+.fun-n{text-align:right;font-weight:700;color:#1E293B}
+.fun-n small{color:#94A3B8;font-weight:400}
+.note{font-size:11px;color:#64748B;margin-top:8px}
+@media(max-width:700px){.fun-row{grid-template-columns:120px 1fr 56px}.wrap{padding:16px}}
+
 /* ── Vacío ── */
 .empty{text-align:center;padding:32px;color:#CBD5E1;font-size:13px}
 
@@ -4986,8 +5162,8 @@ tbody tr:hover td{background:#FAFAFA}
     <img src="https://assets.jumpseller.com/store/cintecsa/themes/954643/settings/e6f636bc6ca9fb2e0341/logo%20cintec%20color_.png?1771944795"
          style="height:36px;filter:brightness(0) invert(1)" alt="CINTEC" onerror="this.style.display='none'">
     <div>
-      <div class="hdr-title">Panel de Control · Bot WhatsApp</div>
-      <div class="hdr-sub">Automatización de cotizaciones CINTEC</div>
+      <div class="hdr-title">Panel de Control · Asistente CINTEC</div>
+      <div class="hdr-sub">${etiquetaCanal}${pruebas ? " · incluye pruebas" : ""}</div>
     </div>
   </div>
   <div style="display:flex;align-items:center;gap:16px">
@@ -5001,6 +5177,85 @@ tbody tr:hover td{background:#FAFAFA}
 </div>
 
 <div class="wrap">
+
+  <div class="tabs">
+    <a class="tab${canal === "todos" ? " on" : ""}" href="${qs("todos", pruebas)}">Total</a>
+    <a class="tab${canal === "whatsapp" ? " on" : ""}" href="${qs("whatsapp", pruebas)}">WhatsApp</a>
+    <a class="tab${canal === "web" ? " on" : ""}" href="${qs("web", pruebas)}">Chat web</a>
+    <a class="toggle${pruebas ? " on" : ""}" href="${qs(canal, !pruebas)}">${pruebas ? "Incluyendo pruebas · ocultarlas" : "Incluir pruebas"}</a>
+  </div>
+
+  <!-- ── Conversaciones ── -->
+  <div class="row row-6">
+    <div class="kpi red"><div class="kpi-icon">💬</div><div class="kpi-label">Conversaciones</div>
+      <div class="kpi-value">${totalConvs}</div><div class="kpi-sub">${desdeLink} desde un producto de la tienda</div></div>
+    <div class="kpi green"><div class="kpi-icon">✅</div><div class="kpi-label">Tasa de cierre</div>
+      <div class="kpi-value">${tasaCierre}%</div><div class="kpi-sub">${cierres.length} con cotización o solicitud</div></div>
+    <div class="kpi blue"><div class="kpi-icon">📋</div><div class="kpi-label">Cierres</div>
+      <div class="kpi-value">${cierres.length}</div><div class="kpi-sub">${cierresPor("cotizacion")} cotiz. · ${cierresPor("solicitud")} solic. · ${cierresPor("contacto")} ejecutivo</div></div>
+    <div class="kpi teal"><div class="kpi-icon">❓</div><div class="kpi-label">Consultas respondidas</div>
+      <div class="kpi-value">${consRespondidas}</div><div class="kpi-sub">de ${consultas.length} consultas</div></div>
+    <div class="kpi purple"><div class="kpi-icon">📨</div><div class="kpi-label">Derivadas a ejecutivo</div>
+      <div class="kpi-value">${consDerivadas}</div><div class="kpi-sub">el bot no tenía el dato</div></div>
+    <div class="kpi orange"><div class="kpi-icon">🪪</div><div class="kpi-label">Contactos captados</div>
+      <div class="kpi-value">${eventos.filter(e => e.evento === "lead").length}</div><div class="kpi-sub">${consFuera} consultas fuera de tema</div></div>
+  </div>
+
+  <div class="row row-2">
+    <div class="panel">
+      <div class="panel-hdr"><div class="panel-title">🔻 Embudo de conversación</div></div>
+      ${totalConvs === 0 ? `<div class="empty">Aún no hay conversaciones registradas con el nuevo seguimiento</div>` :
+        embudo.map(f => `<div class="fun-row"><div>${f.label}</div>
+          <div class="fun-bar"><span style="width:${Math.round(f.n * 100 / totalConvs)}%"></span></div>
+          <div class="fun-n">${f.n} <small>${Math.round(f.n * 100 / totalConvs)}%</small></div></div>`).join("")}
+      <div class="note">Cada conversación cuenta una vez por etapa. El seguimiento por etapas empezó el 30-11-2026.</div>
+    </div>
+    <div class="panel">
+      <div class="panel-hdr"><div class="panel-title">🚪 Dónde se quedan las conversaciones</div><span class="panel-pill">sin cierre</span></div>
+      ${abandonos.length === 0 ? `<div class="empty">Sin abandonos registrados</div>` : `
+      <table><thead><tr><th>Paso</th><th style="text-align:center">Conversaciones</th></tr></thead><tbody>
+      ${abandonos.map(([p, n]) => `<tr><td>${escapeHtml(p)}</td><td style="text-align:center;font-weight:700">${n}</td></tr>`).join("")}
+      </tbody></table>`}
+      <div class="note">Se cuenta cuando la conversación queda 30 min sin respuesta o el cliente vuelve a empezar con "hola".</div>
+    </div>
+  </div>
+
+  <div class="row row-3">
+    <div class="panel">
+      <div class="panel-hdr"><div class="panel-title">🔍 Lo más buscado</div></div>
+      ${topBusquedas.length === 0 ? `<div class="empty">Sin búsquedas aún</div>` : `
+      <table><thead><tr><th>Búsqueda</th><th style="text-align:center">Veces</th></tr></thead><tbody>
+      ${topBusquedas.map(([t, n]) => `<tr><td>${escapeHtml(t)}</td><td style="text-align:center;font-weight:700">${n}</td></tr>`).join("")}
+      </tbody></table>`}
+    </div>
+    <div class="panel">
+      <div class="panel-hdr"><div class="panel-title">🚫 Sin resultado</div></div>
+      ${topSinResult.length === 0 ? `<div class="empty">Todo lo buscado se encontró</div>` : `
+      <table><thead><tr><th>Búsqueda</th><th style="text-align:center">Veces</th></tr></thead><tbody>
+      ${topSinResult.map(([t, n]) => `<tr><td>${escapeHtml(t)}</td><td style="text-align:center;font-weight:700">${n}</td></tr>`).join("")}
+      </tbody></table>`}
+    </div>
+    <div class="panel">
+      <div class="panel-hdr"><div class="panel-title">📄 Fichas más consultadas</div></div>
+      ${topConsultados.length === 0 ? `<div class="empty">Sin consultas de fichas aún</div>` : `
+      <table><thead><tr><th>Producto</th><th style="text-align:center">Veces</th></tr></thead><tbody>
+      ${topConsultados.map(([t, n]) => `<tr><td>${escapeHtml(t)}</td><td style="text-align:center;font-weight:700">${n}</td></tr>`).join("")}
+      </tbody></table>`}
+    </div>
+  </div>
+
+  <div class="row row-1">
+    <div class="panel">
+      <div class="panel-hdr"><div class="panel-title">🪪 Contactos captados en consultas de producto</div><span class="panel-pill">15 más recientes</span></div>
+      ${leads.length === 0 ? `<div class="empty">Sin contactos captados aún</div>` : `
+      <table><thead><tr><th>Fecha</th><th>Canal</th><th>Nombre</th><th>Empresa</th><th>Contacto</th></tr></thead><tbody>
+      ${leads.map(l => `<tr><td style="color:#94A3B8;white-space:nowrap">${fmtFecha(l.timestamp)}</td>
+        <td>${l.canal === "web" ? `<span class="tag tag-rec">Web</span>` : `<span class="tag tag-new">WA</span>`}</td>
+        <td style="font-weight:600">${escapeHtml(l.nombre || "–")}</td><td>${escapeHtml(l.empresa || "–")}</td>
+        <td style="color:#475569">${escapeHtml(l.contacto || (l.canal === "web" ? "–" : "+" + l.phone))}</td></tr>`).join("")}
+      </tbody></table>`}
+    </div>
+  </div>
 
   <!-- ── Fila 1: KPIs ── -->
   <div class="row row-6">
@@ -5218,13 +5473,14 @@ tbody tr:hover td{background:#FAFAFA}
       </div>
       ${consultas.length === 0 ? `<div class="empty">Sin consultas registradas aún</div>` : `
       <table>
-        <thead><tr><th>Fecha</th><th>WhatsApp</th><th>Consulta del cliente</th><th>Respuesta del bot</th></tr></thead>
+        <thead><tr><th>Fecha</th><th>Canal</th><th>Consulta del cliente</th><th>Resultado</th><th>Respuesta del bot</th></tr></thead>
         <tbody>
         ${[...consultas].reverse().slice(0, 25).map(c => `
           <tr>
             <td style="color:#94A3B8;white-space:nowrap">${new Date(c.timestamp).toLocaleString("es-CL",{timeZone:"America/Santiago",day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})}</td>
-            <td style="color:#94A3B8">+${escapeHtml(c.phone)}</td>
+            <td style="white-space:nowrap">${quien(c)}</td>
             <td style="max-width:240px">${escapeHtml(c.pregunta || "–")}</td>
+            <td>${{ respondida: `<span class="tag tag-new">Respondida</span>`, derivada: `<span class="tag tag-loop">Derivada</span>`, fuera_de_tema: `<span class="tag tag-sin">Fuera de tema</span>` }[resultadoConsulta(c)]}</td>
             <td style="max-width:340px;color:#94A3B8;font-size:13px">${escapeHtml(c.respuesta || "–")}</td>
           </tr>`).join("")}
         </tbody>
@@ -5241,13 +5497,13 @@ tbody tr:hover td{background:#FAFAFA}
       </div>
       ${contactos.length === 0 ? `<div class="empty">Sin solicitudes registradas</div>` : `
       <table>
-        <thead><tr><th>Fecha</th><th>Nombre</th><th>WhatsApp</th><th>Motivo</th></tr></thead>
+        <thead><tr><th>Fecha</th><th>Nombre</th><th>Canal</th><th>Motivo</th></tr></thead>
         <tbody>
         ${[...contactos].reverse().slice(0, 15).map(c => `
           <tr>
             <td style="color:#94A3B8;white-space:nowrap">${new Date(c.timestamp).toLocaleString("es-CL",{timeZone:"America/Santiago",day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})}</td>
             <td style="font-weight:600">${escapeHtml(c.nombre || "–")}</td>
-            <td style="color:#94A3B8">+${escapeHtml(c.phone)}</td>
+            <td style="white-space:nowrap">${quien(c)}</td>
             <td>${escapeHtml(c.motivo || "–")}</td>
           </tr>`).join("")}
         </tbody>
@@ -5311,7 +5567,7 @@ new Chart(document.getElementById('chartHora'), {
   data:{
     labels:${j(Array.from({length:24}, (_,i) => i+'h'))},
     datasets:[{ data:${j(porHora)},
-      backgroundColor:porHora.map(v => v === Math.max(...${j(porHora)}) ? RED : 'rgba(237,9,20,.25)'),
+      backgroundColor:${j(porHora)}.map(v => v === Math.max(...${j(porHora)}) ? RED : 'rgba(237,9,20,.25)'),
       borderRadius:4 }]
   },
   options:{ ...defaults, scales:{ y:{ beginAtZero:true, ticks:{ stepSize:1 }, grid:{ color:'#F1F5F9' } }, x:{ grid:{ display:false }, ticks:{ font:{ size:9 } } } } }
@@ -5410,7 +5666,7 @@ app.get("/panel", (req, res) => {
   res.setHeader("Content-Security-Policy",
     `default-src 'none'; script-src 'nonce-${nonce}' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; img-src data: https:; connect-src 'none'`
   );
-  res.send(buildKPIPage(nonce, true));
+  res.send(buildKPIPage(nonce, true, { canal: String(req.query.canal || ""), pruebas: req.query.pruebas === "1" }));
 });
 
 app.get("/panel/logout", (req, res) => {
@@ -5427,11 +5683,14 @@ app.get("/panel/export", (req, res) => {
   const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`; // escape CSV
   const filas = consultas.map(c => [
     new Date(c.timestamp).toLocaleString("es-CL", { timeZone: "America/Santiago" }),
-    "+" + (c.phone || ""),
+    canalDe(c.phone) === "web" ? "Chat web" : "WhatsApp",
+    canalDe(c.phone) === "web" ? (c.contacto?.contacto || "") : "+" + (c.phone || ""),
+    esRegistroPrueba(c) ? "Sí" : "No",
+    c.resultado || "",
     c.pregunta  || "",
     c.respuesta || "",
   ].map(esc).join(","));
-  const csv = "﻿" + ["Fecha,WhatsApp,Consulta del cliente,Respuesta del bot", ...filas].join("\r\n");
+  const csv = "﻿" + ["Fecha,Canal,Contacto,Prueba,Resultado,Consulta del cliente,Respuesta del bot", ...filas].join("\r\n");
 
   const fecha = new Date().toISOString().slice(0, 10);
   res.setHeader("Content-Type", "text/csv; charset=utf-8");
